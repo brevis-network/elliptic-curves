@@ -249,36 +249,60 @@ impl FieldElement {
             return CtOption::new(Self::ZERO, 1.into());
         }
 
-        /// 3 is a NQR of the secp256k1 base field.
-        const NQR: FieldElement = FieldElement::from_u64(3);
-
+        // Which of the two roots comes back is the hook's choice.
         let (status, result) = crate::call_sqrt_hook(
             value.to_bytes().as_slice(),
             Self::MODULUS,
-            NQR.to_bytes().as_slice(),
+            Self::SQRT_NQR.to_bytes().as_slice(),
         );
-        let result = FieldBytes::from_slice(result.as_slice());
+
+        value.sqrt_from_hint(status, result.as_slice())
+    }
+
+    /// 3 is a NQR of the secp256k1 base field.
+    #[cfg(any(target_os = "zkvm", test))]
+    const SQRT_NQR: FieldElement = FieldElement::from_u64(3);
+
+    /// The result of `sqrt` for a normalized element that is not zero, from the hook's answer:
+    /// with a status of 1, a root of the element, and with a status of 0, a root of the element
+    /// times [`Self::SQRT_NQR`], which shows that the element has none. The answer is the
+    /// prover's to choose: one that does not prove its claim panics, and so does a status that
+    /// is neither 0 nor 1.
+    #[cfg(any(target_os = "zkvm", test))]
+    fn sqrt_from_hint(&self, status: u8, result: &[u8]) -> CtOption<Self> {
+        let result = FieldBytes::from_slice(result);
         let result = Self::from_repr(*result).unwrap();
 
-        if status == 0 {
-            assert!(
-                ((result * result).negate(1) + value * &NQR)
-                    .normalizes_to_zero()
-                    .unwrap_u8()
-                    == 1,
-                "Sqrt hook returned invalid hint, NQR root didnt match."
-            );
-        } else {
-            assert!(
-                ((result * result).negate(1) + value)
-                    .normalizes_to_zero()
-                    .unwrap_u8()
-                    == 1,
-                "Sqrt hook returned invalid hint, sqrt is invalid."
-            );
-        }
+        match status {
+            0 => {
+                // A root that shows a non-square is never zero.
+                assert!(
+                    !bool::from(result.is_zero()),
+                    "Sqrt hook returned invalid hint, zero shows nothing."
+                );
+                assert!(
+                    ((result * result).negate(1) + *self * &Self::SQRT_NQR)
+                        .normalizes_to_zero()
+                        .unwrap_u8()
+                        == 1,
+                    "Sqrt hook returned invalid hint, NQR root didnt match."
+                );
 
-        CtOption::new(result, Choice::from(status))
+                CtOption::new(result, Choice::from(0))
+            }
+            1 => {
+                assert!(
+                    ((result * result).negate(1) + *self)
+                        .normalizes_to_zero()
+                        .unwrap_u8()
+                        == 1,
+                    "Sqrt hook returned invalid hint, sqrt is invalid."
+                );
+
+                CtOption::new(result, Choice::from(1))
+            }
+            _ => panic!("Sqrt hook returned invalid hint, status is neither 0 nor 1."),
+        }
     }
 
     #[cfg(target_os = "zkvm")]
@@ -782,6 +806,134 @@ mod tests {
         let two = one + &one;
         let four = two.square();
         assert_eq!(four.sqrt().unwrap().normalize(), two.normalize());
+    }
+
+    /// A root of 25. The other is -5.
+    fn five() -> FieldElement {
+        FieldElement::from_u64(5)
+    }
+
+    fn twenty_five() -> FieldElement {
+        five().square().normalize()
+    }
+
+    #[test]
+    fn sqrt_from_hint_takes_what_proves_its_claim() {
+        for root in [five(), five().negate(1).normalize()] {
+            let hinted = twenty_five().sqrt_from_hint(1, &root.to_bytes());
+            assert_eq!(hinted.unwrap().normalize(), root);
+        }
+
+        // 3 has no root, which a root of 3 * 3 shows.
+        let three = FieldElement::SQRT_NQR;
+        assert!(bool::from(three.sqrt().is_none()));
+        assert!(bool::from(
+            three.sqrt_from_hint(0, &three.to_bytes()).is_none()
+        ));
+    }
+
+    // A true root with a status that is neither 0 nor 1.
+
+    #[test]
+    #[should_panic(expected = "status is neither 0 nor 1")]
+    fn sqrt_from_hint_refuses_status_2() {
+        let _ = twenty_five().sqrt_from_hint(2, &five().to_bytes());
+    }
+
+    #[test]
+    #[should_panic(expected = "status is neither 0 nor 1")]
+    fn sqrt_from_hint_refuses_status_3() {
+        let _ = twenty_five().sqrt_from_hint(3, &five().to_bytes());
+    }
+
+    #[test]
+    #[should_panic(expected = "status is neither 0 nor 1")]
+    fn sqrt_from_hint_refuses_status_255() {
+        let _ = twenty_five().sqrt_from_hint(255, &five().to_bytes());
+    }
+
+    #[test]
+    #[should_panic(expected = "sqrt is invalid")]
+    fn sqrt_from_hint_refuses_a_wrong_root() {
+        let _ = twenty_five().sqrt_from_hint(1, &FieldElement::ONE.to_bytes());
+    }
+
+    /// 3 is a root of 3 * 3, not of 3.
+    #[test]
+    #[should_panic(expected = "sqrt is invalid")]
+    fn sqrt_from_hint_refuses_a_root_for_a_non_square() {
+        let three = FieldElement::SQRT_NQR;
+        let _ = three.sqrt_from_hint(1, &three.to_bytes());
+    }
+
+    #[test]
+    #[should_panic(expected = "NQR root didnt match")]
+    fn sqrt_from_hint_refuses_to_call_a_square_a_non_square() {
+        let _ = twenty_five().sqrt_from_hint(0, &five().to_bytes());
+    }
+
+    #[test]
+    #[should_panic]
+    fn sqrt_from_hint_refuses_a_short_root() {
+        let _ = twenty_five().sqrt_from_hint(1, &five().to_bytes()[1..]);
+    }
+
+    /// 5 + p, which is 5 again and is not reduced.
+    #[test]
+    #[should_panic]
+    fn sqrt_from_hint_refuses_a_root_that_is_not_reduced() {
+        let mut root = [0xff; 32];
+        root[27] = 0xfe;
+        root[30] = 0xfc;
+        root[31] = 0x34;
+        let _ = twenty_five().sqrt_from_hint(1, &root);
+    }
+
+    #[test]
+    #[should_panic]
+    fn sqrt_from_hint_refuses_a_long_root() {
+        let mut root = five().to_bytes().to_vec();
+        root.push(0);
+        let _ = twenty_five().sqrt_from_hint(1, &root);
+    }
+
+    #[test]
+    #[should_panic]
+    fn sqrt_from_hint_refuses_an_empty_root() {
+        let _ = twenty_five().sqrt_from_hint(1, &[]);
+    }
+
+    /// Zero is a root of zero times anything.
+    #[test]
+    #[should_panic(expected = "zero shows nothing")]
+    fn sqrt_from_hint_refuses_to_call_zero_a_non_square() {
+        let _ = FieldElement::ZERO.sqrt_from_hint(0, &[0; 32]);
+    }
+
+    /// Every element that is not zero has an answer for exactly one of the two claims.
+    #[test]
+    fn sqrt_from_hint_agrees_with_sqrt() {
+        let (mut squares, mut non_squares) = (0, 0);
+        for i in 1..=200 {
+            let x = FieldElement::from_u64(i);
+            match Option::<FieldElement>::from(x.sqrt()) {
+                Some(root) => {
+                    squares += 1;
+                    for root in [root.normalize(), root.negate(1).normalize()] {
+                        let hinted = x.sqrt_from_hint(1, &root.to_bytes());
+                        assert_eq!(hinted.unwrap().normalize(), root);
+                    }
+                }
+                None => {
+                    non_squares += 1;
+                    let root = (x * FieldElement::SQRT_NQR).normalize().sqrt().unwrap();
+                    for root in [root.normalize(), root.negate(1).normalize()] {
+                        assert!(bool::from(x.sqrt_from_hint(0, &root.to_bytes()).is_none()));
+                    }
+                }
+            }
+        }
+        assert!(squares > 50 && non_squares > 50, "{squares} {non_squares}");
     }
 
     #[test]

@@ -44,7 +44,7 @@ hex = "=0.4"
 # This crate follows pico's dev branch at a pinned commit. To pick up a change in pico-patch-libs,
 # move this rev and the lockfile; pico then moves its pin of this crate. docs/patched-crates.md in
 # pico has the steps and the checks.
-pico-patch-libs = { git = "https://github.com/brevis-network/pico", rev = "2a80e6db02db402e2722e651749d757348b7f4b6" }
+pico-patch-libs = { git = "https://github.com/brevis-network/pico", rev = "7f3fa7ee379599810fdcd3966d9b3df70e3802c5" }
 
 [dev-dependencies]
 blobby = "0.3"

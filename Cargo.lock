@@ -845,7 +845,7 @@ dependencies = [
 [[package]]
 name = "pico-patch-libs"
 version = "3.2.0"
-source = "git+https://github.com/brevis-network/pico?rev=2a80e6db02db402e2722e651749d757348b7f4b6#2a80e6db02db402e2722e651749d757348b7f4b6"
+source = "git+https://github.com/brevis-network/pico?rev=7f3fa7ee379599810fdcd3966d9b3df70e3802c5#7f3fa7ee379599810fdcd3966d9b3df70e3802c5"
 dependencies = [
  "bincode",
  "elliptic-curve",

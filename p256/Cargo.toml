@@ -20,16 +20,24 @@ rust-version = "1.65"
 elliptic-curve = { version = "0.13.8", default-features = false, features = ["hazmat", "sec1"] }
 
 # optional dependencies
-ecdsa-core = { version = "0.16", package = "ecdsa", optional = true, default-features = false, features = ["der"] }
+ecdsa-core = { version = "0.16.9", package = "ecdsa", optional = true, default-features = false, features = ["der"] }
 hex-literal = { version = "0.4", optional = true }
 primeorder = { version = "0.13", optional = true, path = "../primeorder" }
 serdect = { version = "0.2", optional = true, default-features = false }
 sha2 = { version = "0.10", optional = true, default-features = false }
 
+[target.'cfg(all(target_os = "zkvm", target_vendor = "pico"))'.dependencies]
+getrandom = { version = "0.2", features = ["custom"] }
+hex = "=0.4"
+# This crate follows pico's dev branch at a pinned commit. To pick up a change in pico-patch-libs,
+# move this rev and the lockfile; pico then moves its pin of this crate. docs/patched-crates.md in
+# pico has the steps and the checks.
+pico-patch-libs = { git = "https://github.com/brevis-network/pico", rev = "7f3fa7ee379599810fdcd3966d9b3df70e3802c5" }
+
 [dev-dependencies]
 blobby = "0.3"
 criterion = "0.5"
-ecdsa-core = { version = "0.16", package = "ecdsa", default-features = false, features = ["dev"] }
+ecdsa-core = { version = "0.16.9", package = "ecdsa", default-features = false, features = ["dev"] }
 hex-literal = "0.4"
 primeorder = { version = "0.13.5", features = ["dev"], path = "../primeorder" }
 proptest = "1"
@@ -54,6 +62,9 @@ serde = ["ecdsa-core?/serde", "elliptic-curve/serde", "primeorder?/serde", "serd
 sha256 = ["digest", "sha2"]
 test-vectors = ["dep:hex-literal"]
 voprf = ["elliptic-curve/voprf", "sha2"]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_vendor, values("pico"))'] }
 
 [package.metadata.docs.rs]
 all-features = true

@@ -49,7 +49,7 @@ pico-patch-libs = { git = "https://github.com/brevis-network/pico", rev = "7f3fa
 [dev-dependencies]
 blobby = "0.3"
 criterion = "0.5"
-ecdsa-core = { git = "https://github.com/brevis-network/signatures", branch = "patch-v1.1.0-rv64", package = "ecdsa", default-features = false, features = ["der"] }
+ecdsa-core = { git = "https://github.com/brevis-network/signatures", branch = "patch-v1.1.0-rv64", package = "ecdsa", default-features = false, features = ["der", "dev"] }
 hex-literal = "0.4"
 num-bigint = "0.4"
 num-traits = "0.2"

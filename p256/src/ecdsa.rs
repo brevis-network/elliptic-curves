@@ -39,7 +39,11 @@
 //! # }
 //! ```
 
-pub use ecdsa_core::signature::{self, Error};
+pub use ecdsa_core::{
+    self,
+    signature::{self, Error},
+    RecoveryId,
+};
 
 use super::NistP256;
 

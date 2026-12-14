@@ -25,7 +25,7 @@ use elliptic_curve::{
     Curve, ScalarPrimitive,
 };
 
-#[cfg(feature = "bits")]
+#[cfg(all(not(all(target_os = "zkvm", target_vendor = "pico")), feature = "bits"))]
 use {crate::ScalarBits, elliptic_curve::group::ff::PrimeFieldBits};
 
 #[cfg(feature = "serde")]
@@ -130,8 +130,73 @@ impl Scalar {
     }
 
     /// Returns the multiplicative inverse of self, if self is non-zero
+    #[cfg(not(all(target_os = "zkvm", target_vendor = "pico")))]
     pub fn invert(&self) -> CtOption<Self> {
         CtOption::new(self.invert_unchecked(), !self.is_zero())
+    }
+
+    /// Returns the multiplicative inverse of self, if self is non-zero
+    #[cfg(all(target_os = "zkvm", target_vendor = "pico"))]
+    pub fn invert(&self) -> CtOption<Self> {
+        if self.is_zero().into() {
+            return CtOption::new(Self::ZERO, Choice::from(0));
+        }
+
+        let result = crate::call_inv_hook(&self.to_bytes(), ORDER_HEX);
+        let bytes: [u8; 32] = result
+            .as_slice()
+            .try_into()
+            .expect("Invalid inverse hint length");
+        let result = Scalar::from_repr(bytes.into()).expect("Non-canonical inverse hint");
+
+        assert!(
+            &result * self == Self::ONE,
+            "Inv hook returned invalid hint, inv is invalid."
+        );
+
+        CtOption::new(result, Choice::from(1))
+    }
+
+    /// 7 is a non-quadratic residue for p256 scalar field.
+    #[cfg(any(all(target_os = "zkvm", target_vendor = "pico"), test))]
+    fn sqrt_nqr() -> Scalar {
+        Scalar::from_u128(7)
+    }
+
+    /// The result of `sqrt` for a scalar that is not zero, from the hook's answer: with a status
+    /// of 1, a root of the scalar, and with a status of 0, a root of the scalar times
+    /// [`Self::sqrt_nqr`], which shows that the scalar has none. The answer is the prover's to
+    /// choose: one that does not prove its claim panics, and so does a status that is neither 0
+    /// nor 1.
+    #[cfg(any(all(target_os = "zkvm", target_vendor = "pico"), test))]
+    fn sqrt_from_hint(&self, status: u8, result: &[u8]) -> CtOption<Self> {
+        let bytes: [u8; 32] = result.try_into().expect("Invalid square root hint length");
+        let result = Scalar::from_repr(bytes.into()).expect("Non-canonical square root hint");
+
+        match status {
+            0 => {
+                // A root that shows a non-square is never zero.
+                assert!(
+                    !bool::from(result.is_zero()),
+                    "Sqrt hook returned invalid hint, zero shows nothing."
+                );
+                assert!(
+                    result * result == *self * &Self::sqrt_nqr(),
+                    "Sqrt hook returned invalid hint, root for the non-square did not match."
+                );
+
+                CtOption::new(result, Choice::from(0))
+            }
+            1 => {
+                assert!(
+                    result * result == *self,
+                    "Sqrt hook returned invalid hint, sqrt is invalid."
+                );
+
+                CtOption::new(result, Choice::from(1))
+            }
+            _ => panic!("Sqrt hook returned invalid hint, status is neither 0 nor 1."),
+        }
     }
 
     /// Returns the multiplicative inverse of self.
@@ -237,6 +302,7 @@ impl Field for Scalar {
     /// Tonelli-Shank's algorithm for q mod 16 = 1
     /// <https://eprint.iacr.org/2012/685.pdf> (page 12, algorithm 5)
     #[allow(clippy::many_single_char_names)]
+    #[cfg(not(all(target_os = "zkvm", target_vendor = "pico")))]
     fn sqrt(&self) -> CtOption<Self> {
         // Note: `pow_vartime` is constant-time with respect to `self`
         let w = self.pow_vartime(&[
@@ -274,6 +340,19 @@ impl Field for Scalar {
         }
 
         CtOption::new(x, x.square().ct_eq(self))
+    }
+
+    #[cfg(all(target_os = "zkvm", target_vendor = "pico"))]
+    fn sqrt(&self) -> CtOption<Self> {
+        if self.is_zero().into() {
+            return CtOption::new(Self::ZERO, Choice::from(1));
+        }
+
+        // Which of the two roots comes back is the hook's choice.
+        let (status, result) =
+            crate::call_sqrt_hook(&self.to_bytes(), ORDER_HEX, &Scalar::sqrt_nqr().to_bytes());
+
+        self.sqrt_from_hint(status, result.as_slice())
     }
 
     fn sqrt_ratio(num: &Self, div: &Self) -> (Choice, Self) {
@@ -314,7 +393,7 @@ impl PrimeField for Scalar {
     }
 }
 
-#[cfg(feature = "bits")]
+#[cfg(all(not(all(target_os = "zkvm", target_vendor = "pico")), feature = "bits"))]
 impl PrimeFieldBits for Scalar {
     #[cfg(target_pointer_width = "32")]
     type ReprBits = [u32; 8];
@@ -527,7 +606,7 @@ impl From<&Scalar> for U256 {
     }
 }
 
-#[cfg(feature = "bits")]
+#[cfg(all(not(all(target_os = "zkvm", target_vendor = "pico")), feature = "bits"))]
 impl From<&Scalar> for ScalarBits {
     fn from(scalar: &Scalar) -> ScalarBits {
         scalar.0.to_words().into()
@@ -769,6 +848,138 @@ mod tests {
     impl_field_invert_tests!(Scalar);
     impl_field_sqrt_tests!(Scalar);
     impl_primefield_tests!(Scalar, T);
+
+    /// A root of 9. The other is -3.
+    fn three() -> Scalar {
+        Scalar::from(3u64)
+    }
+
+    fn nine() -> Scalar {
+        Scalar::from(9u64)
+    }
+
+    #[test]
+    fn sqrt_from_hint_takes_what_proves_its_claim() {
+        for root in [three(), -three()] {
+            let hinted = nine().sqrt_from_hint(1, &root.to_bytes());
+            assert_eq!(hinted.unwrap(), root);
+        }
+
+        // 7 has no root, which a root of 7 * 7 shows.
+        let seven = Scalar::sqrt_nqr();
+        assert!(bool::from(seven.sqrt().is_none()));
+        assert!(bool::from(
+            seven.sqrt_from_hint(0, &seven.to_bytes()).is_none()
+        ));
+    }
+
+    // A true root with a status that is neither 0 nor 1.
+
+    #[test]
+    #[should_panic(expected = "status is neither 0 nor 1")]
+    fn sqrt_from_hint_refuses_status_2() {
+        let _ = nine().sqrt_from_hint(2, &three().to_bytes());
+    }
+
+    #[test]
+    #[should_panic(expected = "status is neither 0 nor 1")]
+    fn sqrt_from_hint_refuses_status_3() {
+        let _ = nine().sqrt_from_hint(3, &three().to_bytes());
+    }
+
+    #[test]
+    #[should_panic(expected = "status is neither 0 nor 1")]
+    fn sqrt_from_hint_refuses_status_255() {
+        let _ = nine().sqrt_from_hint(255, &three().to_bytes());
+    }
+
+    #[test]
+    #[should_panic(expected = "sqrt is invalid")]
+    fn sqrt_from_hint_refuses_a_wrong_root() {
+        let _ = nine().sqrt_from_hint(1, &Scalar::ONE.to_bytes());
+    }
+
+    /// 7 is a root of 7 * 7, not of 7.
+    #[test]
+    #[should_panic(expected = "sqrt is invalid")]
+    fn sqrt_from_hint_refuses_a_root_for_a_non_square() {
+        let seven = Scalar::sqrt_nqr();
+        let _ = seven.sqrt_from_hint(1, &seven.to_bytes());
+    }
+
+    #[test]
+    #[should_panic(expected = "root for the non-square did not match")]
+    fn sqrt_from_hint_refuses_to_call_a_square_a_non_square() {
+        let _ = nine().sqrt_from_hint(0, &three().to_bytes());
+    }
+
+    #[test]
+    #[should_panic(expected = "Invalid square root hint length")]
+    fn sqrt_from_hint_refuses_a_short_root() {
+        let _ = nine().sqrt_from_hint(1, &three().to_bytes()[1..]);
+    }
+
+    /// 3 + n, which is 3 again and is not reduced.
+    #[test]
+    #[should_panic(expected = "Non-canonical square root hint")]
+    fn sqrt_from_hint_refuses_a_root_that_is_not_reduced() {
+        use elliptic_curve::{
+            bigint::{Encoding, U256},
+            Curve,
+        };
+
+        let root = crate::NistP256::ORDER
+            .wrapping_add(&U256::from_u64(3))
+            .to_be_bytes();
+        let _ = nine().sqrt_from_hint(1, &root);
+    }
+
+    #[test]
+    #[should_panic(expected = "Invalid square root hint length")]
+    fn sqrt_from_hint_refuses_a_long_root() {
+        let mut root = three().to_bytes().to_vec();
+        root.push(0);
+        let _ = nine().sqrt_from_hint(1, &root);
+    }
+
+    #[test]
+    #[should_panic(expected = "Invalid square root hint length")]
+    fn sqrt_from_hint_refuses_an_empty_root() {
+        let _ = nine().sqrt_from_hint(1, &[]);
+    }
+
+    /// Zero is a root of zero times anything.
+    #[test]
+    #[should_panic(expected = "zero shows nothing")]
+    fn sqrt_from_hint_refuses_to_call_zero_a_non_square() {
+        let _ = Scalar::ZERO.sqrt_from_hint(0, &[0; 32]);
+    }
+
+    /// Every scalar that is not zero has an answer for exactly one of the two claims.
+    #[test]
+    fn sqrt_from_hint_agrees_with_sqrt() {
+        let (mut squares, mut non_squares) = (0, 0);
+        for i in 1..=200u64 {
+            let x = Scalar::from(i);
+            match Option::<Scalar>::from(x.sqrt()) {
+                Some(root) => {
+                    squares += 1;
+                    for root in [root, -root] {
+                        let hinted = x.sqrt_from_hint(1, &root.to_bytes());
+                        assert_eq!(hinted.unwrap(), root);
+                    }
+                }
+                None => {
+                    non_squares += 1;
+                    let root = (x * Scalar::sqrt_nqr()).sqrt().unwrap();
+                    for root in [root, -root] {
+                        assert!(bool::from(x.sqrt_from_hint(0, &root.to_bytes()).is_none()));
+                    }
+                }
+            }
+        }
+        assert!(squares > 50 && non_squares > 50, "{squares} {non_squares}");
+    }
 
     #[test]
     fn from_to_bytes_roundtrip() {

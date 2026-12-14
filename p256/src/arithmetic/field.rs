@@ -354,8 +354,30 @@ impl FieldElement {
     }
 
     /// Returns the multiplicative inverse of self, if self is non-zero.
+    #[cfg(not(all(target_os = "zkvm", target_vendor = "pico")))]
     pub fn invert(&self) -> CtOption<Self> {
         CtOption::new(self.invert_unchecked(), !self.is_zero())
+    }
+
+    #[cfg(all(target_os = "zkvm", target_vendor = "pico"))]
+    pub fn invert(&self) -> CtOption<Self> {
+        if self.is_zero().into() {
+            return CtOption::new(FieldElement::ZERO, Choice::from(0));
+        }
+
+        let result = crate::call_inv_hook(&self.to_bytes(), MODULUS_HEX);
+        let bytes: [u8; 32] = result
+            .as_slice()
+            .try_into()
+            .expect("Invalid inverse hint length");
+        let result = FieldElement::from_repr(bytes.into()).expect("Non-canonical inverse hint");
+
+        assert!(
+            (&result * self) == FieldElement::ONE,
+            "Inv hook returned invalid hint, inv is invalid."
+        );
+
+        CtOption::new(result, Choice::from(1))
     }
 
     /// Returns the multiplicative inverse of self.
@@ -382,6 +404,7 @@ impl FieldElement {
     }
 
     /// Returns the square root of self mod p, or `None` if no square root exists.
+    #[cfg(not(all(target_os = "zkvm", target_vendor = "pico")))]
     pub fn sqrt(&self) -> CtOption<Self> {
         // We need to find alpha such that alpha^2 = beta mod p. For secp256r1,
         // p ≡ 3 mod 4. By Euler's Criterion, beta^(p-1)/2 ≡ 1 mod p. So:
@@ -408,6 +431,59 @@ impl FieldElement {
             sqrt,
             (&sqrt * &sqrt).ct_eq(self), // Only return Some if it's the square root.
         )
+    }
+
+    #[cfg(all(target_os = "zkvm", target_vendor = "pico"))]
+    pub fn sqrt(&self) -> CtOption<Self> {
+        if self.is_zero().into() {
+            return CtOption::new(FieldElement::ZERO, Choice::from(1));
+        }
+
+        // Which of the two roots comes back is the hook's choice.
+        let (status, res) =
+            crate::call_sqrt_hook(&self.to_bytes(), MODULUS_HEX, &Self::SQRT_NQR.to_bytes());
+
+        self.sqrt_from_hint(status, res.as_slice())
+    }
+
+    /// 3 is a non-quadratic residue for p256 basefield
+    #[cfg(any(all(target_os = "zkvm", target_vendor = "pico"), test))]
+    const SQRT_NQR: FieldElement = FieldElement::from_u64(3);
+
+    /// The result of `sqrt` for an element that is not zero, from the hook's answer: with a
+    /// status of 1, a root of the element, and with a status of 0, a root of the element times
+    /// [`Self::SQRT_NQR`], which shows that the element has none. The answer is the prover's to
+    /// choose: one that does not prove its claim panics, and so does a status that is neither 0
+    /// nor 1.
+    #[cfg(any(all(target_os = "zkvm", target_vendor = "pico"), test))]
+    fn sqrt_from_hint(&self, status: u8, result: &[u8]) -> CtOption<Self> {
+        let bytes: [u8; 32] = result.try_into().expect("Invalid square root hint length");
+        let result = FieldElement::from_repr(bytes.into()).expect("Non-canonical square root hint");
+
+        match status {
+            0 => {
+                // A root that shows a non-square is never zero.
+                assert!(
+                    !bool::from(result.is_zero()),
+                    "Sqrt hook returned invalid hint, zero shows nothing."
+                );
+                assert!(
+                    (&result * &result) == self * &Self::SQRT_NQR,
+                    "Sqrt hook returned invalid hint, root for the non-square did not match."
+                );
+
+                CtOption::new(result, Choice::from(0))
+            }
+            1 => {
+                assert!(
+                    (&result * &result) == *self,
+                    "Sqrt hook returned invalid hint, sqrt is invalid."
+                );
+
+                CtOption::new(result, Choice::from(1))
+            }
+            _ => panic!("Sqrt hook returned invalid hint, status is neither 0 nor 1."),
+        }
     }
 }
 
@@ -683,6 +759,136 @@ mod tests {
     fn one_is_multiplicative_identity() {
         let one = FieldElement::ONE;
         assert_eq!(one.mul(&one), one);
+    }
+
+    /// A root of 25. The other is -5.
+    fn five() -> FieldElement {
+        FieldElement::from_u64(5)
+    }
+
+    fn twenty_five() -> FieldElement {
+        FieldElement::from_u64(25)
+    }
+
+    #[test]
+    fn sqrt_from_hint_takes_what_proves_its_claim() {
+        for root in [five(), -five()] {
+            let hinted = twenty_five().sqrt_from_hint(1, &root.to_bytes());
+            assert_eq!(hinted.unwrap(), root);
+        }
+
+        // 3 has no root, which a root of 3 * 3 shows.
+        let three = FieldElement::SQRT_NQR;
+        assert!(bool::from(three.sqrt().is_none()));
+        assert!(bool::from(
+            three.sqrt_from_hint(0, &three.to_bytes()).is_none()
+        ));
+    }
+
+    // A true root with a status that is neither 0 nor 1.
+
+    #[test]
+    #[should_panic(expected = "status is neither 0 nor 1")]
+    fn sqrt_from_hint_refuses_status_2() {
+        let _ = twenty_five().sqrt_from_hint(2, &five().to_bytes());
+    }
+
+    #[test]
+    #[should_panic(expected = "status is neither 0 nor 1")]
+    fn sqrt_from_hint_refuses_status_3() {
+        let _ = twenty_five().sqrt_from_hint(3, &five().to_bytes());
+    }
+
+    #[test]
+    #[should_panic(expected = "status is neither 0 nor 1")]
+    fn sqrt_from_hint_refuses_status_255() {
+        let _ = twenty_five().sqrt_from_hint(255, &five().to_bytes());
+    }
+
+    #[test]
+    #[should_panic(expected = "sqrt is invalid")]
+    fn sqrt_from_hint_refuses_a_wrong_root() {
+        let _ = twenty_five().sqrt_from_hint(1, &FieldElement::ONE.to_bytes());
+    }
+
+    /// 3 is a root of 3 * 3, not of 3.
+    #[test]
+    #[should_panic(expected = "sqrt is invalid")]
+    fn sqrt_from_hint_refuses_a_root_for_a_non_square() {
+        let three = FieldElement::SQRT_NQR;
+        let _ = three.sqrt_from_hint(1, &three.to_bytes());
+    }
+
+    #[test]
+    #[should_panic(expected = "root for the non-square did not match")]
+    fn sqrt_from_hint_refuses_to_call_a_square_a_non_square() {
+        let _ = twenty_five().sqrt_from_hint(0, &five().to_bytes());
+    }
+
+    #[test]
+    #[should_panic(expected = "Invalid square root hint length")]
+    fn sqrt_from_hint_refuses_a_short_root() {
+        let _ = twenty_five().sqrt_from_hint(1, &five().to_bytes()[1..]);
+    }
+
+    /// 5 + p, which is 5 again and is not reduced.
+    #[test]
+    #[should_panic(expected = "Non-canonical square root hint")]
+    fn sqrt_from_hint_refuses_a_root_that_is_not_reduced() {
+        use elliptic_curve::bigint::{Encoding, U256};
+
+        let root = super::MODULUS
+            .0
+            .wrapping_add(&U256::from_u64(5))
+            .to_be_bytes();
+        let _ = twenty_five().sqrt_from_hint(1, &root);
+    }
+
+    #[test]
+    #[should_panic(expected = "Invalid square root hint length")]
+    fn sqrt_from_hint_refuses_a_long_root() {
+        let mut root = five().to_bytes().to_vec();
+        root.push(0);
+        let _ = twenty_five().sqrt_from_hint(1, &root);
+    }
+
+    #[test]
+    #[should_panic(expected = "Invalid square root hint length")]
+    fn sqrt_from_hint_refuses_an_empty_root() {
+        let _ = twenty_five().sqrt_from_hint(1, &[]);
+    }
+
+    /// Zero is a root of zero times anything.
+    #[test]
+    #[should_panic(expected = "zero shows nothing")]
+    fn sqrt_from_hint_refuses_to_call_zero_a_non_square() {
+        let _ = FieldElement::ZERO.sqrt_from_hint(0, &[0; 32]);
+    }
+
+    /// Every element that is not zero has an answer for exactly one of the two claims.
+    #[test]
+    fn sqrt_from_hint_agrees_with_sqrt() {
+        let (mut squares, mut non_squares) = (0, 0);
+        for i in 1..=200 {
+            let x = FieldElement::from_u64(i);
+            match Option::<FieldElement>::from(x.sqrt()) {
+                Some(root) => {
+                    squares += 1;
+                    for root in [root, -root] {
+                        let hinted = x.sqrt_from_hint(1, &root.to_bytes());
+                        assert_eq!(hinted.unwrap(), root);
+                    }
+                }
+                None => {
+                    non_squares += 1;
+                    let root = (x * FieldElement::SQRT_NQR).sqrt().unwrap();
+                    for root in [root, -root] {
+                        assert!(bool::from(x.sqrt_from_hint(0, &root.to_bytes()).is_none()));
+                    }
+                }
+            }
+        }
+        assert!(squares > 50 && non_squares > 50, "{squares} {non_squares}");
     }
 
     #[test]
